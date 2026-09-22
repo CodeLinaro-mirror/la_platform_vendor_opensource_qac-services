@@ -7,7 +7,7 @@
         "activeUserId": 0,
         "appList": [
             {
-                "packageName": "com.android.settings",
+                "packageName": "com.amazon.mShop.android.shopping",
                 "isSensitive": false
             },
             {
@@ -75,7 +75,7 @@
                     }
                 },
                 {
-                    "appName": "com.android.settings",
+                    "appName": "com.amazon.mShop.android.shopping",
                     "selector": {
                         "accept_threshold": 0.0,
                         "remove_threshold": 0.05,

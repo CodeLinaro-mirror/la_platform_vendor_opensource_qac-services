@@ -67,7 +67,7 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
         android:id="@+id/btnStartCapture"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Test startCapture"
+        android:text="Start Capture Session"
         android:layout_marginTop="8dp"
         android:enabled="false" />
 
@@ -75,7 +75,7 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
         android:id="@+id/btnStopCapture"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Test stopCapture"
+        android:text="Stop Capture Session"
         android:layout_marginTop="8dp"
         android:enabled="false" />
 
@@ -83,7 +83,7 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
         android:id="@+id/btnUpdateConfig"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Test updateCaptureConfig"
+        android:text="Update Capture Config"
         android:layout_marginTop="8dp"
         android:enabled="false" />
 
@@ -91,7 +91,7 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
         android:id="@+id/btnDeleteCapture"
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
-        android:text="Test deleteCapture"
+        android:text="Delete Captures"
         android:layout_marginTop="8dp"
         android:enabled="false" />
 
