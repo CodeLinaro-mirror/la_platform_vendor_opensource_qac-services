@@ -56,6 +56,11 @@ class ContentChangedHandler {
     private volatile boolean isWaitingUiAnimation = false;
 
     /**
+     * Invalidates stability polls that were posted before a session reset.
+     */
+    private volatile long resetGeneration = 0;
+
+    /**
      * Structural hash of the last captured accessibility tree.
      * Accessed only from the main looper callbacks and reset post.
      */
@@ -115,7 +120,8 @@ class ContentChangedHandler {
         Log.v(TAG, "WINDOW_CONTENT_CHANGED: starting animation wait for " + appName);
 
         long startTime = System.currentTimeMillis();
-        scheduleStabilityPoll(appName, /* oldKey= */ "", /* stableCount= */ 0, startTime);
+        scheduleStabilityPoll(appName, /* oldKey= */ "", /* stableCount= */ 0, startTime,
+                resetGeneration);
     }
 
     /**
@@ -133,6 +139,7 @@ class ContentChangedHandler {
 
     /** Resets all state. Safe to call from any thread. */
     void reset() {
+        resetGeneration++;
         isWaitingUiAnimation = false;
         lastUiScreenChangeTsMs = 0;
         // currentNodeStructHash is main-looper-only; post the clear to avoid a data race.
@@ -144,13 +151,17 @@ class ContentChangedHandler {
     // -------------------------------------------------------------------------
 
     private void scheduleStabilityPoll(String appName, String oldKey,
-            int stableCount, long startTime) {
+            int stableCount, long startTime, long generation) {
         Log.i(TAG, "[DISPATCH_TIMER_CHECK] type=content_change poll_interval_ms=" + POLL_INTERVAL_MS);
         mainHandler.postDelayed(() ->
-                doPoll(appName, oldKey, stableCount, startTime), POLL_INTERVAL_MS);
+                doPoll(appName, oldKey, stableCount, startTime, generation), POLL_INTERVAL_MS);
     }
 
-    private void doPoll(String appName, String oldKey, int stableCount, long startTime) {
+    private void doPoll(String appName, String oldKey, int stableCount, long startTime,
+            long generation) {
+        if (generation != resetGeneration) {
+            return;
+        }
         // Abort if any inhibitor became true while we were waiting.
         if (scrollTracker.isUserScrolling()) {
             Log.d(TAG, "WINDOW_CONTENT_CHANGED: scroll resumed; aborting animation wait.");
@@ -173,7 +184,7 @@ class ContentChangedHandler {
 
         if (root == null) {
             if (elapsed < CONTENT_CHANGED_DEBOUNCE_MS) {
-                scheduleStabilityPoll(appName, oldKey, stableCount, startTime);
+                scheduleStabilityPoll(appName, oldKey, stableCount, startTime, generation);
             } else {
                 Log.d(TAG, "WINDOW_CONTENT_CHANGED: root null at timeout; fallback.");
                 onFallback();
@@ -186,19 +197,22 @@ class ContentChangedHandler {
 
         int nextStableCount = newKey.equals(oldKey) ? stableCount + 1 : 0;
         if (nextStableCount >= STABLE_CYCLES_REQUIRED) {
-            onStable(appName);
+            onStable(appName, generation);
             return;
         }
 
         if (elapsed < CONTENT_CHANGED_DEBOUNCE_MS) {
-            scheduleStabilityPoll(appName, newKey, nextStableCount, startTime);
+            scheduleStabilityPoll(appName, newKey, nextStableCount, startTime, generation);
         } else {
             Log.d(TAG, "WINDOW_CONTENT_CHANGED: timeout waiting for stable tree; fallback.");
             onFallback();
         }
     }
 
-    private void onStable(String appName) {
+    private void onStable(String appName, long generation) {
+        if (generation != resetGeneration) {
+            return;
+        }
         if (longPressDetector.isWithinLongPressWindow()) {
             isWaitingUiAnimation = false;
             Log.d(TAG, "WINDOW_CONTENT_CHANGED: onStable within long-press window; skip capture.");

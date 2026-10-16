@@ -96,6 +96,8 @@ public class ScreenUnderstandingService extends Service implements NativeBridge.
                     Log.i(tag, "createSession() : " + output);
 
                     if(output == -1){
+                        waitingCommand = -1;
+                        waitingConfig = null;
                         if (mSampleAppCallback != null) {
                             try {
                                 Status status = new Status();
@@ -109,6 +111,8 @@ public class ScreenUnderstandingService extends Service implements NativeBridge.
                     }
                 } else {
                     Log.e(tag, "NativeBridge not connected");
+                    waitingCommand = -1;
+                    waitingConfig = null;
                     if (mSampleAppCallback != null) {
                         try {
                             Status status = new Status();
@@ -165,6 +169,8 @@ public class ScreenUnderstandingService extends Service implements NativeBridge.
                     bridge.updateConfig(currentSessionId, configJsonStr);
                 } else {
                     Log.e(tag, "NativeBridge not connected");
+                    waitingCommand = -1;
+                    waitingConfig = null;
                     if (mSampleAppCallback != null) {
                         try {
                             Status status = new Status();
@@ -204,6 +210,10 @@ public class ScreenUnderstandingService extends Service implements NativeBridge.
                     bridge.destroySession(currentSessionId);
                 } else {
                     Log.e(tag, "NativeBridge not connected");
+                    currentSessionId = -1;
+                    waitingCommand = -1;
+                    waitingConfig = null;
+                    handleCommand(Commands.CMD_STOP_SESSION, "");
                     if (mSampleAppCallback != null) {
                         try {
                             Status status = new Status();
@@ -308,12 +318,15 @@ public class ScreenUnderstandingService extends Service implements NativeBridge.
     public void onDestroy() {
         NativeBridge bridge = SharedObjects.getNativeBridge();
         if (bridge != null) {
-            if (currentSessionId > 0) {
+            if (currentSessionId >= 0) {
                 bridge.destroySession(currentSessionId);
             }
             bridge.disconnect();
             SharedObjects.setNativeBridge(null);
         }
+        mSampleAppCallback = null;
+        waitingCommand = -1;
+        waitingConfig = null;
         super.onDestroy();
     }
 
@@ -611,5 +624,60 @@ public class ScreenUnderstandingService extends Service implements NativeBridge.
             waitingCommand = -1;
             waitingConfig = null;
         }
+    }
+
+    @Override
+    public void onControlSessionError(long sessionId,
+        vendor.qti.screen_understanding.display_capture.Status status) {
+        Log.e(tag, "onError Callback from NativeBridge: SessionId: " + sessionId);
+
+        if (mSampleAppCallback != null) {
+            try {
+                Status callbackStatus = new Status();
+                callbackStatus.code = ErrorCode.INTERNAL_ERROR;
+                callbackStatus.message = status != null ? status.message : "Native capture error";
+                mSampleAppCallback.onError(sessionId, callbackStatus);
+            } catch (RemoteException e) {
+                Log.e(tag, "Failed to call onError callback", e);
+            }
+        }
+
+        if (status != null && status.code
+                == vendor.qti.screen_understanding.display_capture.StatusCode.CAPTURE_FAILED) {
+            return;
+        }
+
+        long activeSessionId = currentSessionId;
+        waitingCommand = -1;
+        waitingConfig = null;
+
+        NativeBridge bridge = SharedObjects.getNativeBridge();
+        if (activeSessionId >= 0 && bridge != null && bridge.isConnected()) {
+            bridge.destroySession(activeSessionId);
+        }
+
+        currentSessionId = -1;
+        handleCommand(Commands.CMD_STOP_SESSION, "");
+    }
+
+    @Override
+    public void onControlSessionLost() {
+        Log.e(tag, "Native display capture service connection lost");
+
+        if (mSampleAppCallback != null) {
+            try {
+                Status status = new Status();
+                status.code = ErrorCode.INTERNAL_ERROR;
+                status.message = "Display capture service connection lost";
+                mSampleAppCallback.onError(-1, status);
+            } catch (RemoteException e) {
+                Log.e(tag, "Failed to call onError callback", e);
+            }
+        }
+
+        currentSessionId = -1;
+        waitingCommand = -1;
+        waitingConfig = null;
+        handleCommand(Commands.CMD_STOP_SESSION, "");
     }
 }

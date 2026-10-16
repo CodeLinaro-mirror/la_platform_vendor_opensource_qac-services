@@ -58,6 +58,14 @@ public class NativeBridge {
             public void onError(long sessionId, Status status) throws RemoteException {
                 Log.e(LOG_TAG, "Callback: onError - " + sessionId + ": ");
 
+                if (status == null) {
+                    Log.e(LOG_TAG, "Callback: onError received null status");
+                    if (mListener != null) {
+                        mListener.onControlSessionError(sessionId, null);
+                    }
+                    return;
+                }
+
                 Log.e(LOG_TAG, "Callback: onError - " + status.message);
 
                 // TODO: error handling part is pending. Adding placeholders for now.
@@ -85,7 +93,7 @@ public class NativeBridge {
                 }
 
                 if (mListener != null) {
-                    mListener.onControlSessionReady(sessionId, false);
+                    mListener.onControlSessionError(sessionId, status);
                 }
             }
 
@@ -112,6 +120,9 @@ public class NativeBridge {
             Log.e(LOG_TAG, "Native service died!");
             mService = null;
             mServiceBinder = null;
+            if (mListener != null) {
+                mListener.onControlSessionLost();
+            }
         }
     };
 
@@ -137,6 +148,16 @@ public class NativeBridge {
          * @param sessionId Session identifier.
          */
         void onControlSessionConfigUpdated(long sessionId);
+
+        /**
+         * Called when the native service reports a control-session error.
+         */
+        void onControlSessionError(long sessionId, Status status);
+
+        /**
+         * Called when the native service binder dies while a session may be active.
+         */
+        void onControlSessionLost();
     }
 
     /**
@@ -303,21 +324,22 @@ public class NativeBridge {
      * @param accessibilityEventType accessibility event number
      * @param timestampNs timestamp when event occurred
      * @param tag optional fields for debugging
-     * @param captureFd File descriptor containing raw image data
+     * @param captureFd File descriptor containing raw image data. This method consumes and closes
+     *                  the descriptor after the binder call, including error paths.
      */
     public void addCaptureFd(long sessionId, String appName, int accessibilityEventType,
         long timestampNs, String tag, ParcelFileDescriptor captureFd) {
-        if (mService == null) {
-            Log.e(LOG_TAG, "Service not connected");
-            return;
-        }
-
         if (captureFd == null) {
             Log.e(LOG_TAG, "Capture file descriptor is null");
             return;
         }
 
         try {
+            if (mService == null) {
+                Log.e(LOG_TAG, "Service not connected");
+                return;
+            }
+
             CaptureParams captureParams =
                 ConfigParser.createCaptureParams(appName, accessibilityEventType, timestampNs, tag);
             if (captureParams == null) {
@@ -331,6 +353,12 @@ public class NativeBridge {
                     + ", status: " + status);
         } catch (Exception e) {
             Log.e(LOG_TAG, "Error calling addCaptureFd()", e);
+        } finally {
+            try {
+                captureFd.close();
+            } catch (Exception e) {
+                Log.w(LOG_TAG, "Failed to close capture FD", e);
+            }
         }
     }
 
