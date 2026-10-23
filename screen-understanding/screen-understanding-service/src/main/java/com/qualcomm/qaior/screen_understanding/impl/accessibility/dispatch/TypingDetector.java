@@ -17,7 +17,8 @@ import android.view.accessibility.AccessibilityNodeInfo;
  *
  * Any event whose source node has inputType != 0 (an active input field)
  *
- * Once a typing signal is seen, non-scroll/non-click events are suppressed for
+ * Direct typing-source events are consumed immediately by EventDispatcher.
+ * Recent typing also suppresses non-scroll/non-click follow-up events for
  * DISABLE_TYPING_MILLIS ms to avoid capturing mid-input states.
  */
 class TypingDetector {
@@ -26,14 +27,19 @@ class TypingDetector {
     static final long DISABLE_TYPING_MILLIS = 2000;
 
     private volatile long latestTypingTime = 0;
+    private volatile long latestKeystrokeTime = 0;
 
     /**
      * Called in EventDispatcher.handleEvent for TYPE_VIEW_TEXT_CHANGED and
      * TYPE_VIEW_TEXT_SELECTION_CHANGED before the event is posted to the event thread.
      * These are always typing signals and do not need source-node inspection.
      */
-    void markTypingNow() {
-        latestTypingTime = System.currentTimeMillis();
+    void markTypingNow(int eventType) {
+        long now = System.currentTimeMillis();
+        latestTypingTime = now;
+        if (eventType == AccessibilityEvent.TYPE_VIEW_TEXT_CHANGED) {
+            latestKeystrokeTime = now;
+        }
     }
 
     /**
@@ -48,7 +54,7 @@ class TypingDetector {
         if (source == null) return false;
         try {
             if (source.getInputType() != 0) {
-                latestTypingTime = System.currentTimeMillis();
+                markTypingNow(event.getEventType());
                 return true;
             }
         } finally {
@@ -66,7 +72,13 @@ class TypingDetector {
         return System.currentTimeMillis() <= (latestTypingTime + DISABLE_TYPING_MILLIS);
     }
 
+    boolean isUserActivelyTyping() {
+        if (latestKeystrokeTime == 0) return false;
+        return System.currentTimeMillis() <= (latestKeystrokeTime + DISABLE_TYPING_MILLIS);
+    }
+
     void reset() {
         latestTypingTime = 0;
+        latestKeystrokeTime = 0;
     }
 }

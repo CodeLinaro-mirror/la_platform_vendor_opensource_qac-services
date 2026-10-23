@@ -13,9 +13,9 @@ public interface CaptureCallback {
     /**
      * @param appName   package name of the foreground app
      * @param eventType {@link android.view.accessibility.AccessibilityEvent} type constant
-     * @param timestamp wall-clock milliseconds at event time
+     * @param timestampMs wall-clock milliseconds at event time
      * @param tag
      *
      */
-    void onCapture(String appName, int eventType, long timestamp, String tag);
+    void onCapture(String appName, int eventType, long timestampMs, String tag);
 }

@@ -110,9 +110,6 @@ public class ConfigParser {
                 new FieldSpec("mnn_matcher_m_max", true),
                 new FieldSpec("mnn_matcher_d", true),
                 new FieldSpec("mnn_matcher_pretranspose_desc2", true),
-                new FieldSpec("use_spatial_pruning", true),
-                new FieldSpec("spatial_pruning_grid_size", true),
-                new FieldSpec("spatial_pruning_top_k_per_cell", true),
                 new FieldSpec("spatial_dist_tol", true),
                 new FieldSpec("min_cluster_size", true),
                 new FieldSpec("heatmap_cossim", true),
@@ -126,7 +123,10 @@ public class ConfigParser {
                 new FieldSpec("is_path", true),
                 new FieldSpec("use_fixed_size", true),
                 new FieldSpec("preproc_fixed_height", true),
-                new FieldSpec("preproc_fixed_width", true)
+                new FieldSpec("preproc_fixed_width", true),
+                new FieldSpec("use_spatial_pruning", true),
+                new FieldSpec("spatial_pruning_grid_size", true),
+                new FieldSpec("spatial_pruning_top_k_per_cell", true)
             );
 
             // Queue threshold config
@@ -142,6 +142,10 @@ public class ConfigParser {
                 new FieldSpec("remove_threshold", true),
                 new FieldSpec("max_size", true),
                 new FieldSpec("pruning_strategy", true),
+                new FieldSpec("use_inline_eviction", true),
+                new FieldSpec("lookback", true),
+                new FieldSpec("inline_evict_threshold", true),
+                new FieldSpec("probe_trigger", true),
                 new FieldSpec("queue_threshold_config", true, queueThresholdSpec)
             );
 
