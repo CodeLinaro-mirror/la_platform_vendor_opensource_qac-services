@@ -16,19 +16,17 @@ import android.os.ServiceManager;
 import android.os.SystemClock;
 import android.util.Log;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileNotFoundException;
 import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.InputStream;
 import java.nio.MappedByteBuffer;
 import java.nio.channels.FileChannel;
 import java.nio.file.Path;
 import java.nio.file.Paths;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.concurrent.Executor;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
 import vendor.qti.screen_understanding.display_capture.BufferEntry;
 import vendor.qti.screen_understanding.display_capture.BufferInfo;
 import vendor.qti.screen_understanding.display_capture.CompressionCodec;
@@ -54,7 +52,7 @@ public class CaptureDataClient {
     private static final int INVALID_SESSION_ID = -1;
 
     private boolean mIsRequestingCompression = false;
-    private boolean mDoScreenshotDump = false;
+    private volatile boolean mDoScreenshotDump = false;
     private Context mContext;
     private IDisplayCaptureData mCaptureDataService;
     private boolean mIsBound = false;
@@ -62,7 +60,11 @@ public class CaptureDataClient {
     private long mSessionId = INVALID_SESSION_ID;
     private ReceiverConfig mReceiverConfig;
     private String mSavePath;
-    private Executor mSaveDataExecutor = Executors.newSingleThreadExecutor();
+    private final Object mSaveDataLock = new Object();
+    // Keep an unbounded dump queue so capture callbacks are not forced to perform
+    // frame I/O when the dump worker is busy.
+    private final ExecutorService mSaveDataExecutor = Executors.newSingleThreadExecutor();
+    private volatile boolean mIsTornDown = false;
     private IBinder mServiceBinder;
 
     // BufferInfo client-side analogue
@@ -95,6 +97,44 @@ public class CaptureDataClient {
                     e.fd = null;
                 }
             }
+        }
+
+        /**
+         * Create an independent copy with duplicated FDs.
+         */
+        public ScreenshotData duplicate() {
+            ScreenshotData copy = new ScreenshotData();
+            copy.timestamp = timestamp;
+            if (entries == null) {
+                return copy;
+            }
+
+            copy.entries = new Entry[entries.length];
+            for (int i = 0; i < entries.length; ++i) {
+                Entry source = entries[i];
+                Entry destination = new Entry();
+                copy.entries[i] = destination;
+                if (source == null) {
+                    continue;
+                }
+
+                destination.type = source.type;
+                destination.width = source.width;
+                destination.height = source.height;
+                destination.format = source.format;
+                destination.codec = source.codec;
+
+                if (source.fd != null) {
+                    try {
+                        destination.fd = ParcelFileDescriptor.dup(source.fd.getFileDescriptor());
+                    } catch (IOException e) {
+                        Log.e(TAG, "Failed to duplicate screenshot FD", e);
+                        copy.closeQuietly();
+                        return null;
+                    }
+                }
+            }
+            return copy;
         }
 
         public static String formatToString(byte format) {
@@ -168,31 +208,63 @@ public class CaptureDataClient {
                 String filename = Long.toString(timestamp) + "_" + sizeStr + "_" + formatStr;
                 File rgbOutFile = saveRoot.resolve(filename + ".rgb").toFile();
                 File pngOutFile = saveRoot.resolve(filename + ".png").toFile();
+                ParcelFileDescriptor sourcePfd = e.fd;
+                e.fd = null;
 
-                try (FileInputStream fis = new FileInputStream(e.fd.getFileDescriptor());
-                     FileChannel inChannel = fis.getChannel();
-                     FileOutputStream fos = new FileOutputStream(rgbOutFile, false);) {
-                    long size = inChannel.size();
+                try (ParcelFileDescriptor.AutoCloseInputStream fis =
+                         new ParcelFileDescriptor.AutoCloseInputStream(sourcePfd)) {
+                    long size = fis.getChannel().size();
                     Log.d(TAG, "Screenshot buffer size: " + size);
                     if (size <= 0)
                         throw new IOException("Cannot mmap: size=" + size);
 
-                    MappedByteBuffer mapped = inChannel.map(FileChannel.MapMode.READ_ONLY, 0, size);
+                    // Capture buffers are native gralloc/dma-buf FDs. They support mmap(),
+                    // but are not stream-readable; read() returns EINVAL for these FDs.
+                    MappedByteBuffer mappedBuffer = fis.getChannel().map(
+                        FileChannel.MapMode.READ_ONLY, 0, size);
 
-                    byte[] buffer = new byte[64 * 1024];
-                    while (mapped.hasRemaining()) {
-                        int n = Math.min(mapped.remaining(), buffer.length);
-                        mapped.get(buffer, 0, n);
-                        fos.write(buffer, 0, n);
+                    try (FileOutputStream fos = new FileOutputStream(rgbOutFile, false)) {
+                        FileChannel outputChannel = fos.getChannel();
+                        while (mappedBuffer.hasRemaining()) {
+                            outputChannel.write(mappedBuffer);
+                        }
                     }
-
-                    fos.getFD().sync();
-                } finally {
-                    e.fd.close();
-                    e.fd = null;
                 }
             }
             return savedFiles;
+        }
+    }
+
+    private final class DumpTask implements Runnable {
+        private final List<ScreenshotData> mScreenshots;
+
+        DumpTask(List<ScreenshotData> screenshots) {
+            mScreenshots = screenshots;
+        }
+
+        @Override
+        public void run() {
+            try {
+                for (ScreenshotData data : mScreenshots) {
+                    try {
+                        data.saveToTempFiles(mSavePath);
+                    } catch (Exception e) {
+                        Log.e(TAG, "Exception while saving new screenshots: " + e);
+                    } finally {
+                        data.closeQuietly();
+                    }
+                }
+            } finally {
+                close();
+            }
+        }
+
+        void close() {
+            for (ScreenshotData data : mScreenshots) {
+                if (data != null) {
+                    data.closeQuietly();
+                }
+            }
         }
     }
 
@@ -215,6 +287,8 @@ public class CaptureDataClient {
 
         /**
          * Called when buffers are received.
+         * The data is valid only while this callback is executing. The client closes the FDs
+         * after the callback returns.
          *
          * @param data List of screenshot data
          */
@@ -262,6 +336,10 @@ public class CaptureDataClient {
         new IDisplayCaptureDataCallback.Stub() {
             @Override
             public void onBufferReceived(BufferInfo[] buffers) {
+                if (buffers == null) {
+                    Log.e(TAG, "onBufferReceived invoked with null buffers");
+                    return;
+                }
                 long timestamp = SystemClock.elapsedRealtime();
                 Log.i(TAG, "onBufferReceived: " + buffers.length + " buffers at time " + timestamp);
 
@@ -273,21 +351,44 @@ public class CaptureDataClient {
 
                 if (mDoScreenshotDump == false) {
                     Log.d(TAG, "onBufferReceived: Not dumping screenshots due to user pref");
+                    for (ScreenshotData data : screenshots) {
+                        data.closeQuietly();
+                    }
                     return;
                 }
 
-                mSaveDataExecutor.execute(() -> {
-                    for (ScreenshotData data : screenshots) {
-                        try {
-                            data.saveToTempFiles(mSavePath);
-                        } catch (Exception e) {
-                            Log.e(TAG, "Exception while saving new screenshots: " + e);
+                List<ScreenshotData> dumpScreenshots = new ArrayList<>();
+                for (ScreenshotData data : screenshots) {
+                    ScreenshotData duplicate = data.duplicate();
+                    if (duplicate != null) {
+                        dumpScreenshots.add(duplicate);
+                    }
+                }
+
+                if (!dumpScreenshots.isEmpty()) {
+                    DumpTask task = new DumpTask(dumpScreenshots);
+                    synchronized (mSaveDataLock) {
+                        if (mIsTornDown) {
+                            task.close();
+                        } else {
+                            try {
+                                mSaveDataExecutor.execute(task);
+                            } catch (RejectedExecutionException e) {
+                                Log.e(TAG, "Dump executor rejected screenshot task", e);
+                                task.close();
+                            }
                         }
                     }
-                });
+                }
 
-                if (mConnectionListener != null) {
-                    mConnectionListener.onBufferReceived(screenshots);
+                try {
+                    if (mConnectionListener != null) {
+                        mConnectionListener.onBufferReceived(screenshots);
+                    }
+                } finally {
+                    for (ScreenshotData data : screenshots) {
+                        data.closeQuietly();
+                    }
                 }
             }
 
@@ -342,6 +443,11 @@ public class CaptureDataClient {
             Log.e(TAG, "Native service died!");
             mCaptureDataService = null;
             mServiceBinder = null;
+            mIsBound = false;
+            mSessionId = INVALID_SESSION_ID;
+            if (mConnectionListener != null) {
+                mConnectionListener.onServiceDisconnected();
+            }
         }
     };
 
@@ -497,6 +603,21 @@ public class CaptureDataClient {
      * Automatically unsubscribes if currently subscribed.
      */
     public void teardown() {
+        List<Runnable> pendingTasks = null;
+        synchronized (mSaveDataLock) {
+            if (!mIsTornDown) {
+                mIsTornDown = true;
+                pendingTasks = mSaveDataExecutor.shutdownNow();
+            }
+        }
+        if (pendingTasks != null) {
+            for (Runnable task : pendingTasks) {
+                if (task instanceof DumpTask) {
+                    ((DumpTask) task).close();
+                }
+            }
+        }
+
         if (mIsBound) {
             // Unsubscribe before unbinding
             if (mSessionId != INVALID_SESSION_ID) {
@@ -507,7 +628,11 @@ public class CaptureDataClient {
                 }
             }
 
+            if (mServiceBinder != null) {
+                mServiceBinder.unlinkToDeath(mDeathRecipient, 0);
+            }
             mCaptureDataService = null;
+            mServiceBinder = null;
             mIsBound = false;
             mSessionId = INVALID_SESSION_ID;
             Log.i(TAG, "Service unbound");
@@ -559,11 +684,11 @@ public class CaptureDataClient {
     }
 
     private List<ScreenshotData> createScreenshotDataFrom(BufferInfo[] buffers) {
+        if (buffers == null || buffers.length == 0) {
+            return new ArrayList<>();
+        }
         List<ScreenshotData> screenshots = new ArrayList<>(buffers.length);
         Log.i(TAG, "Rcvd " + buffers.length + " BufferInfo");
-        if (buffers == null || buffers.length == 0) {
-            return screenshots;
-        }
 
         for (BufferInfo bufferInfo : buffers) {
             if (bufferInfo == null) {
@@ -601,11 +726,18 @@ public class CaptureDataClient {
                 out.codec = be.codec;
 
                 if (be.fd != null) {
+                    ParcelFileDescriptor sourcePfd = be.fd;
                     try {
-                        out.fd = ParcelFileDescriptor.dup(be.fd.getFileDescriptor());
+                        out.fd = ParcelFileDescriptor.dup(sourcePfd.getFileDescriptor());
                     } catch (IOException dupError) {
                         Log.i(TAG, "FAILED TO DUP FD, skipping");
                         continue;
+                    } finally {
+                        try {
+                            sourcePfd.close();
+                        } catch (IOException ignored) {
+                        }
+                        be.fd = null;
                     }
                 } else {
                     Log.i(TAG, "NULL FD, skipping");

@@ -127,6 +127,18 @@ public class DisplayCaptureAccessibilityService extends AccessibilityService
 
     @Override
     public void onDestroy() {
+        long activeSessionId = sessionId;
+        ongoingSession = false;
+        sessionId = -1;
+        allowedPackages = Collections.emptySet();
+
+        if (activeSessionId >= 0) {
+            NativeBridge bridge = SharedObjects.getNativeBridge();
+            if (bridge != null && bridge.isConnected()) {
+                bridge.destroySession(activeSessionId);
+            }
+        }
+
         if (isReceiverRegistered) {
             try {
                 unregisterReceiver(commandReceiver);
@@ -423,6 +435,11 @@ public class DisplayCaptureAccessibilityService extends AccessibilityService
 
     @Override
     public void onCapture(String appName, int eventType, long timestampMs, String tag) {
+        if (!ongoingSession || sessionId < 0) {
+            Log.d(logTag, "onCapture: dropping capture because no session is active");
+            return;
+        }
+
         Set<String> allowed = allowedPackages;
         String tagReason = getTagReason(tag);
 
