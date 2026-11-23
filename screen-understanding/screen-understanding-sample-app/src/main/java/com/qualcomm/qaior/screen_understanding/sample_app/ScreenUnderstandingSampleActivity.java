@@ -515,6 +515,9 @@ public class ScreenUnderstandingSampleActivity extends AppCompatActivity {
             isBound = false;
         }
         if (mDataServiceConnection != null) {
+            if (mDataServiceBinder != null) {
+                mDataServiceBinder.teardown();
+            }
             unbindService(mDataServiceConnection);
             mDataServiceConnection = null;
             isDataServiceBound = false;
@@ -536,6 +539,13 @@ public class ScreenUnderstandingSampleActivity extends AppCompatActivity {
             }
             void setCompressionEnabled(boolean enabled) throws RemoteException {
                 if (mDataClient != null) mDataClient.setCompressionEnabled(enabled);
+            }
+            void teardown() {
+                if (mDataClient != null) {
+                    mDataClient.teardown();
+                    mDataClient = null;
+                }
+                stopSelf();
             }
         }
 

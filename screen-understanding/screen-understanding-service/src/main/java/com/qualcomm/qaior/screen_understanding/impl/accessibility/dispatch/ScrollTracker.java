@@ -9,14 +9,17 @@ import android.graphics.Rect;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
 import android.util.Log;
+import java.util.ArrayList;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 /**
  * Tracks per-widget scroll state and decides whether the current event has scrolled far enough
- * to warrant a new capture (≥ 50% of the viewport). Fires an extra CaptureCallback call
- * for high-velocity intermediate frames (previous position) when needed.
+ * to warrant a new capture (≥ 50% of the viewport). Returns capture decisions to
+ * EventDispatcher, including high-velocity intermediate frame requests when needed.
  *
  * All public methods must be called from the same serial thread
  * (the EventDispatcher event thread). isUserScrolling() may be called from any thread.
@@ -27,15 +30,11 @@ class ScrollTracker {
 
     static final long DISABLE_SCROLLING_MILLIS = 500;
 
-    /** Max gap between last user interaction and a horizontal scroll for it to count as user-driven. */
-    private static final long AUTO_SCROLL_MAX_GAP_MS = 800L;
-
     private volatile long latestScrollingTime = 0;
-    /** Updated on click and on any vertical scroll that passes the gate. */
-    private volatile long lastUserInteractionMs = 0;
 
     private int screenWidth = 0;
     private int screenHeight = 0;
+    private String latestDirectionHint = "down";
 
     // Keyed by source.hashCode() — same widget, same key.
     private final Map<Integer, ListViewState> listViewStates = new HashMap<>();
@@ -54,6 +53,8 @@ class ScrollTracker {
         final Rect lastVisibleRect = new Rect();
         // Stored for high-velocity intermediate capture tag.
         long lastEventTimestamp = 0;
+        String lastEventDirection = "down";
+        String cachedDirection = "down";
 
         /** Sync lastCapturedRect to the current position after any capture fires. */
         void updateAfterCapture() {
@@ -83,6 +84,58 @@ class ScrollTracker {
         // last-event visible rects — for same-indices pixel detection (#7)
         final Rect lastVisibleFromRect = new Rect();
         final Rect lastVisibleToRect = new Rect();
+        int lastObservedFromIndex = -1;
+        int lastObservedToIndex = -1;
+        String cachedDirection = "down";
+        long lastEventTimestamp = 0;
+        String lastEventDirection = "down";
+    }
+
+    static final class CaptureRequest {
+        final long timestampMs;
+        final String tag;
+
+        CaptureRequest(long timestampMs, String tag) {
+            this.timestampMs = timestampMs;
+            this.tag = tag;
+        }
+    }
+
+    static final class ScrollCaptureDecision {
+        private static final ScrollCaptureDecision NONE =
+                new ScrollCaptureDecision(false, "", Collections.emptyList());
+
+        private final boolean captureCurrent;
+        private final String currentTag;
+        private final List<CaptureRequest> preCaptureRequests;
+
+        private ScrollCaptureDecision(boolean captureCurrent, String currentTag,
+                List<CaptureRequest> preCaptureRequests) {
+            this.captureCurrent = captureCurrent;
+            this.currentTag = currentTag;
+            this.preCaptureRequests = preCaptureRequests;
+        }
+
+        static ScrollCaptureDecision none() {
+            return NONE;
+        }
+
+        static ScrollCaptureDecision current(String currentTag,
+                List<CaptureRequest> preCaptureRequests) {
+            return new ScrollCaptureDecision(true, currentTag, preCaptureRequests);
+        }
+
+        boolean captureCurrent() {
+            return captureCurrent;
+        }
+
+        String currentTag() {
+            return currentTag;
+        }
+
+        List<CaptureRequest> preCaptureRequests() {
+            return preCaptureRequests;
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -97,62 +150,40 @@ class ScrollTracker {
     /**
      * Evaluates whether the event warrants a capture.
      *
-     * May call cb.onCapture() once for a high-velocity intermediate frame (tag =
-     * {@code "scroll_highvel_prev"}) before returning. Returns true if the caller should
-     * also fire a capture for the current position.
+     * Returns pre-capture requests for high-velocity intermediate frames and whether the
+     * caller should capture the current position.
      */
-    boolean shouldCapture(AccessibilityEvent event, String appName, CaptureCallback cb) {
+    ScrollCaptureDecision evaluateCapture(AccessibilityEvent event) {
         latestScrollingTime = System.currentTimeMillis();
 
         AccessibilityNodeInfo source = event.getSource();
-        if (source == null) return false;
+        if (source == null) return ScrollCaptureDecision.none();
 
         try {
             // Screen-size gate: skip scrollables covering < 70% of the screen.
             Rect visibleRect = new Rect();
             source.getBoundsInScreen(visibleRect);
-            if (visibleRect.isEmpty()) return false;
-
-            // Gate 1: media-surface widgets scroll via auto-play, never user touch.
-            CharSequence cls = source.getClassName();
-            if (cls != null && isAutoMediaClass(cls.toString())) {
-                Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] type=scroll reason=auto_media_class cls=" + cls);
-                return false;
-            }
-
-            // Gate 2: horizontal-only carousel filter.
-            // Pure horizontal scroll with no recent user interaction → auto-play, suppress.
-            // Vertical / mixed scroll → user intent; refresh the interaction timestamp.
-            boolean isHorizontalOnly =
-                Math.abs(event.getScrollY()) < 1 && Math.abs(event.getScrollX()) >= 1;
-            if (isHorizontalOnly) {
-                long msSince = System.currentTimeMillis() - lastUserInteractionMs;
-                if (msSince > AUTO_SCROLL_MAX_GAP_MS) {
-                    Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] type=scroll reason=auto_horizontal_carousel"
-                            + " gap_ms=" + msSince);
-                    return false;
-                }
-            } else if (Math.abs(event.getScrollY()) >= 1) {
-                lastUserInteractionMs = System.currentTimeMillis();
-            }
+            if (visibleRect.isEmpty()) return ScrollCaptureDecision.none();
 
             if (screenWidth > 0 && screenHeight > 0) {
                 long visibleArea = (long) visibleRect.width() * visibleRect.height();
                 long screenArea = (long) screenWidth * screenHeight;
-                if (visibleArea < 0.7 * screenArea) return false;
+                if (visibleArea < 0.7 * screenArea) return ScrollCaptureDecision.none();
             }
 
             int hashCode = source.hashCode();
             String resourceName = source.getViewIdResourceName();
+            boolean isZeroDeltaScroll = event.getScrollDeltaX() == 0
+                    && event.getScrollDeltaY() == 0;
 
             // ListView detection: no pixel coordinates reported, or resource name contains "list".
             boolean isList = (Math.abs(event.getScrollY()) < 1 && Math.abs(event.getScrollX()) < 1)
                     || (resourceName != null && resourceName.contains("list"));
 
             if (isList) {
-                return handleListView(event, source, hashCode, visibleRect, appName, cb);
+                return handleListView(event, source, hashCode, visibleRect, isZeroDeltaScroll);
             } else {
-                return handleScrollView(event, source, visibleRect, appName, cb);
+                return handleScrollView(event, source, visibleRect, isZeroDeltaScroll);
             }
         } finally {
             source.recycle();
@@ -166,10 +197,6 @@ class ScrollTracker {
      */
     void markScrolling() {
         latestScrollingTime = System.currentTimeMillis();
-    }
-
-    void markUserInteraction() {
-        lastUserInteractionMs = System.currentTimeMillis();
     }
 
     /** Returns true if a scroll event arrived within the last DISABLE_SCROLLING_MILLIS ms. */
@@ -197,7 +224,7 @@ class ScrollTracker {
         listViewStates.clear();
         scrollViewStates.clear();
         latestScrollingTime = 0;
-        lastUserInteractionMs = 0;
+        latestDirectionHint = "down";
     }
 
     /** Alias used on session stop/start to fully reset all state. */
@@ -205,12 +232,32 @@ class ScrollTracker {
         resetScrollSession();
     }
 
+    String buildFinalScrollTag() {
+        return buildScrollTag("scroll_final", "final", latestDirectionHint);
+    }
+
+    /** Keep the first token backward-compatible for existing reason checks.
+     *   Semicolon metadata is advisory; display/native capture remains authoritative
+     * for pixel-confirmed direction, overlap, bridge/gap, and transition decisions.
+     */
+    static String buildScrollTag(String reason, String scrollCaptureTypeHint,
+            String directionHint) {
+        StringBuilder tag = new StringBuilder(reason);
+        if (scrollCaptureTypeHint != null && !scrollCaptureTypeHint.isEmpty()) {
+            tag.append(";scrollCaptureTypeHint=").append(scrollCaptureTypeHint);
+        }
+        if (directionHint != null && !directionHint.isEmpty()) {
+            tag.append(";directionHint=").append(directionHint);
+        }
+        return tag.toString();
+    }
+
     // -------------------------------------------------------------------------
     // ScrollView handling
     // -------------------------------------------------------------------------
 
-    private boolean handleScrollView(AccessibilityEvent event, AccessibilityNodeInfo source,
-            Rect visibleRect, String appName, CaptureCallback cb) {
+    private ScrollCaptureDecision handleScrollView(AccessibilityEvent event, AccessibilityNodeInfo source,
+            Rect visibleRect, boolean isZeroDeltaScroll) {
 
         int scrollY = event.getScrollY();
         int scrollX = event.getScrollX();
@@ -218,13 +265,29 @@ class ScrollTracker {
         int visibleWidth = visibleRect.width();
 
         // No pixel coordinates means not a pixel-based scroll view.
-        if (Math.abs(scrollY) < 1 && Math.abs(scrollX) < 1) return false;
+        if (Math.abs(scrollY) < 1 && Math.abs(scrollX) < 1) return ScrollCaptureDecision.none();
 
         ScrollViewState state = findOrCreateScrollViewState(visibleRect);
         state.lastVisibleRect.set(visibleRect);
+        state.cachedDirection = inferScrollViewDirection(event, state.cachedDirection);
+        latestDirectionHint = state.cachedDirection;
         long now = System.currentTimeMillis();
 
+        boolean isFirstScroll = state.lastCapturedRect.top == -1
+                && state.lastCapturedRect.bottom == -1
+                && state.lastCapturedRect.left == -1
+                && state.lastCapturedRect.right == -1;
+        if (isFirstScroll && isZeroDeltaScroll) {
+            state.lastPositionY = scrollY;
+            state.lastPositionX = scrollX;
+            state.lastEventTimestamp = now;
+            state.lastEventDirection = state.cachedDirection;
+            Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] type=scroll reason=zero_delta_first_scroll");
+            return ScrollCaptureDecision.none();
+        }
+
         boolean shouldCapture = false;
+        List<CaptureRequest> preCaptureRequests = new ArrayList<>();
 
         // Vertical overlap.
         if (visibleHeight > 1 && scrollY > 0) {
@@ -244,8 +307,9 @@ class ScrollTracker {
                     if (overlapH < 0
                             && state.lastPositionY != -1
                             && state.lastPositionY != state.lastCapturedRect.top) {
-                        cb.onCapture(appName, AccessibilityEvent.TYPE_VIEW_SCROLLED,
-                                state.lastEventTimestamp, "scroll_highvel_prev");
+                        preCaptureRequests.add(new CaptureRequest(state.lastEventTimestamp,
+                                buildScrollTag("scroll_highvel_prev", "highvel_intermediate",
+                                        state.lastEventDirection)));
                     }
                     shouldCapture = true;
                 }
@@ -269,8 +333,9 @@ class ScrollTracker {
                     if (overlapW < 0
                             && state.lastPositionX != -1
                             && state.lastPositionX != state.lastCapturedRect.left) {
-                        cb.onCapture(appName, AccessibilityEvent.TYPE_VIEW_SCROLLED,
-                                state.lastEventTimestamp, "scroll_highvel_prev");
+                        preCaptureRequests.add(new CaptureRequest(state.lastEventTimestamp,
+                                buildScrollTag("scroll_highvel_prev", "highvel_intermediate",
+                                        state.lastEventDirection)));
                     }
                     shouldCapture = true;
                 }
@@ -279,6 +344,7 @@ class ScrollTracker {
         }
 
         state.lastEventTimestamp = now;
+        state.lastEventDirection = state.cachedDirection;
 
         if (shouldCapture) {
             Log.i(TAG, "[DISPATCH_TIMER_FIRE] type=scroll_capture");
@@ -286,7 +352,11 @@ class ScrollTracker {
             Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] type=scroll reason=within_500ms_window");
         }
 
-        return shouldCapture;
+        if (!shouldCapture) return ScrollCaptureDecision.none();
+        String captureTypeHint = isFirstScroll ? "cold_start" : "normal";
+        return ScrollCaptureDecision.current(
+                buildScrollTag("user_scroll", captureTypeHint, state.cachedDirection),
+                preCaptureRequests);
     }
 
     /**
@@ -316,14 +386,15 @@ class ScrollTracker {
     // ListView handling
     // -------------------------------------------------------------------------
 
-    private boolean handleListView(AccessibilityEvent event, AccessibilityNodeInfo source,
-            int hashCode, Rect visibleRect, String appName, CaptureCallback cb) {
+    private ScrollCaptureDecision handleListView(AccessibilityEvent event, AccessibilityNodeInfo source,
+            int hashCode, Rect visibleRect, boolean isZeroDeltaScroll) {
 
         int fromIndex = event.getFromIndex();
         int toIndex = event.getToIndex();
-        if (fromIndex == -1 && toIndex == -1) return false;
-        if (visibleRect.isEmpty()) return false;
+        if (fromIndex == -1 && toIndex == -1) return ScrollCaptureDecision.none();
+        if (visibleRect.isEmpty()) return ScrollCaptureDecision.none();
 
+        long now = System.currentTimeMillis();
         int itemCount = event.getItemCount();
 
         ListViewState state = listViewStates.get(hashCode);
@@ -332,14 +403,26 @@ class ScrollTracker {
             listViewStates.put(hashCode, state);
         }
 
+        String directionHint = inferListViewDirection(fromIndex, toIndex, state);
+
         // #6: First scroll OR new items appended (lazy-load / infinite-scroll detection).
         boolean isFirstScroll = state.lastCapturedFromIndex == -1 && state.lastCapturedToIndex == -1;
+        if (isFirstScroll && isZeroDeltaScroll) {
+            Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] type=scroll reason=zero_delta_first_scroll");
+            updateListViewEventSnapshot(state, fromIndex, toIndex, now, directionHint);
+            return ScrollCaptureDecision.none();
+        }
+
         boolean isNewItemsAppended = state.lastCapturedToIndex != -1
                 && itemCount > state.lastItemCount && state.lastItemCount != -1
                 && Math.abs(toIndex - state.lastCapturedToIndex) <= 1;
         if (isFirstScroll || isNewItemsAppended) {
+            updateListViewEventSnapshot(state, fromIndex, toIndex, now, directionHint);
             updateListViewAfterCapture(state, fromIndex, toIndex, itemCount, source);
-            return true;
+            String captureTypeHint = isFirstScroll ? "cold_start" : "normal";
+            return ScrollCaptureDecision.current(
+                    buildScrollTag("user_scroll", captureTypeHint, directionHint),
+                    Collections.emptyList());
         }
 
         // Update current-event visible rects for #7 same-indices detection.
@@ -355,20 +438,23 @@ class ScrollTracker {
         int visibleMidY = visibleRect.centerY();
         boolean shouldCapture = false;
 
-        boolean scrollingDown = toIndex > state.lastCapturedToIndex
-                || fromIndex > state.lastCapturedFromIndex;
-        boolean scrollingUp = toIndex < state.lastCapturedToIndex
-                || fromIndex < state.lastCapturedFromIndex;
+        boolean scrollingDown = indexIncreased(toIndex, state.lastCapturedToIndex)
+                || indexIncreased(fromIndex, state.lastCapturedFromIndex);
+        boolean scrollingUp = indexDecreased(toIndex, state.lastCapturedToIndex)
+                || indexDecreased(fromIndex, state.lastCapturedFromIndex);
+        List<CaptureRequest> preCaptureRequests = new ArrayList<>();
 
         // #7: Same indices but pixel position changed — detect via stored last-capture child rects.
         boolean sameIndices = fromIndex == state.lastCapturedFromIndex
                 && toIndex == state.lastCapturedToIndex;
         if (sameIndices && !curFromRect.isEmpty() && !state.lastCapturedFromRect.isEmpty()) {
-            if (curFromRect.bottom > state.lastCapturedFromRect.bottom) {
+            if (curFromRect.bottom < state.lastCapturedFromRect.bottom) {
                 // Items moved up visually → user scrolled down within the same index window.
                 scrollingDown = true;
-            } else if (curFromRect.bottom < state.lastCapturedFromRect.bottom) {
+                directionHint = "down";
+            } else if (curFromRect.bottom > state.lastCapturedFromRect.bottom) {
                 scrollingUp = true;
+                directionHint = "up";
             }
         }
 
@@ -376,9 +462,12 @@ class ScrollTracker {
             // childNodeIndex: position of the previously-captured toIndex within source's current children.
             int childNodeIndex = state.lastCapturedToIndex - fromIndex;
             if (childNodeIndex < 0) {
-                // Scrolled past an entire screen — fire intermediate and capture current.
-                cb.onCapture(appName, AccessibilityEvent.TYPE_VIEW_SCROLLED,
-                        System.currentTimeMillis(), "scroll_highvel_prev");
+                // Preserve the previous event's timing/tag as a bridge hint; the
+                // capture layer decides which buffered frame is actually usable.
+                preCaptureRequests.add(new CaptureRequest(
+                        state.lastEventTimestamp != 0 ? state.lastEventTimestamp : now,
+                        buildScrollTag("scroll_highvel_prev", "highvel_intermediate",
+                                state.lastEventDirection)));
                 shouldCapture = true;
             } else if (childNodeIndex < source.getChildCount()) {
                 AccessibilityNodeInfo child = source.getChild(childNodeIndex);
@@ -406,8 +495,12 @@ class ScrollTracker {
         } else if (scrollingUp) {
             int childNodeIndex = state.lastCapturedFromIndex - fromIndex;
             if (childNodeIndex >= source.getChildCount()) {
-                cb.onCapture(appName, AccessibilityEvent.TYPE_VIEW_SCROLLED,
-                        System.currentTimeMillis(), "scroll_highvel_prev");
+                // Preserve the previous event's timing/tag as a bridge hint; the
+                // capture layer decides which buffered frame is actually usable.
+                preCaptureRequests.add(new CaptureRequest(
+                        state.lastEventTimestamp != 0 ? state.lastEventTimestamp : now,
+                        buildScrollTag("scroll_highvel_prev", "highvel_intermediate",
+                                state.lastEventDirection)));
                 shouldCapture = true;
             } else if (childNodeIndex >= 0) {
                 AccessibilityNodeInfo child = source.getChild(childNodeIndex);
@@ -446,7 +539,72 @@ class ScrollTracker {
             Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] type=scroll reason=within_500ms_window");
         }
 
-        return shouldCapture;
+        updateListViewEventSnapshot(state, fromIndex, toIndex, now, directionHint);
+        if (!shouldCapture) return ScrollCaptureDecision.none();
+        return ScrollCaptureDecision.current(
+                buildScrollTag("user_scroll", "normal", directionHint),
+                preCaptureRequests);
+    }
+
+    private void updateListViewEventSnapshot(ListViewState state, int fromIndex, int toIndex,
+            long timestampMs, String directionHint) {
+        state.lastObservedFromIndex = fromIndex;
+        state.lastObservedToIndex = toIndex;
+        state.cachedDirection = normalizeDirection(directionHint);
+        state.lastEventTimestamp = timestampMs;
+        state.lastEventDirection = state.cachedDirection;
+        latestDirectionHint = state.cachedDirection;
+    }
+
+    // Accessibility direction is a raw event hint and can be noisy during
+    // fling settle, overscroll, or index quantization.
+    private static String inferScrollViewDirection(AccessibilityEvent event, String fallback) {
+        int deltaY = event.getScrollDeltaY();
+        int deltaX = event.getScrollDeltaX();
+        if (deltaY > 0) return "down";
+        if (deltaY < 0) return "up";
+        if (deltaX > 0) return "right";
+        if (deltaX < 0) return "left";
+        return normalizeDirection(fallback);
+    }
+
+    // ListView indices give a useful direction hint, but pixel analysis downstream
+    // still confirms the real scroll direction before acting on reversals.
+    private static String inferListViewDirection(int fromIndex, int toIndex,
+            ListViewState state) {
+        if (indexIncreased(fromIndex, state.lastObservedFromIndex)
+                || indexIncreased(toIndex, state.lastObservedToIndex)) {
+            return "down";
+        }
+        if (indexDecreased(fromIndex, state.lastObservedFromIndex)
+                || indexDecreased(toIndex, state.lastObservedToIndex)) {
+            return "up";
+        }
+        if (indexIncreased(fromIndex, state.lastCapturedFromIndex)
+                || indexIncreased(toIndex, state.lastCapturedToIndex)) {
+            return "down";
+        }
+        if (indexDecreased(fromIndex, state.lastCapturedFromIndex)
+                || indexDecreased(toIndex, state.lastCapturedToIndex)) {
+            return "up";
+        }
+        return normalizeDirection(state.cachedDirection);
+    }
+
+    private static boolean indexIncreased(int current, int previous) {
+        return current != -1 && previous != -1 && current > previous;
+    }
+
+    private static boolean indexDecreased(int current, int previous) {
+        return current != -1 && previous != -1 && current < previous;
+    }
+
+    private static String normalizeDirection(String direction) {
+        if ("up".equals(direction) || "down".equals(direction)
+                || "left".equals(direction) || "right".equals(direction)) {
+            return direction;
+        }
+        return "down";
     }
 
     private void updateListViewAfterCapture(ListViewState state, int fromIndex, int toIndex,
@@ -470,11 +628,5 @@ class ScrollTracker {
                 last.recycle();
             }
         }
-    }
-
-    private static boolean isAutoMediaClass(String className) {
-        return className.equals("android.widget.VideoView")
-            || className.equals("android.view.SurfaceView")
-            || className.equals("android.view.TextureView");
     }
 }

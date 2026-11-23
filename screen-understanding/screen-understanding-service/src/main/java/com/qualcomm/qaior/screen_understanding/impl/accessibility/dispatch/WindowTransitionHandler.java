@@ -13,7 +13,7 @@ import android.view.accessibility.AccessibilityEvent;
 /**
  *
  * On TYPE_WINDOWS_CHANGED / TYPE_WINDOW_STATE_CHANGED, the system fires rapid bursts of events
- * while windows animate in/out. startOrResetDebounce arms a 300 ms debounce; on expiry it polls
+ * while windows animate in/out. startOrResetDebounce arms a 300 ms debounce; on expiry it waits
  * until the UI has been quiet for another 300 ms, then fires a single capture via
  * CaptureCallback with tag "window_settled". All debounce runnables run on the event thread (the
  * same Handler passed at construction) so no extra synchronisation is needed for fields
@@ -26,6 +26,9 @@ class WindowTransitionHandler {
 
     /** Matches WindowsStateChangedEventHandler.STATE_CHANGED_WAIT_TIME_MS. */
     static final long STATE_CHANGED_WAIT_TIME_MS = 300L;
+
+    /** MR193 extended render-settle ceiling for slow UI/content transitions. */
+    static final long RENDER_SETTLE_MAX_MS_DEFAULT = 2000L;
 
     /** Extra settle window after the debounce gate drops. Keyed only on
      *  STATE_CHANGED / WINDOWS_CHANGED — not CONTENT_CHANGED — so it does not
@@ -50,8 +53,7 @@ class WindowTransitionHandler {
      *  Written by markTransition() on the event thread; read by the scroll branch via
      *  timeSinceTransition() to suppress rendering-induced scroll captures. */
     private volatile long lastTransitionTs = 0L;
-
-    private ContentChangedHandler contentChangedHandler;
+    private volatile long renderSettleMaxMs = RENDER_SETTLE_MAX_MS_DEFAULT;
 
     /** Written only from event thread; accessed only from event thread. */
     private String pendingAppName;
@@ -60,10 +62,6 @@ class WindowTransitionHandler {
     WindowTransitionHandler(Handler eventHandler, CaptureCallback captureCallback) {
         this.eventHandler = eventHandler;
         this.captureCallback = captureCallback;
-    }
-
-    void setContentChangedHandler(ContentChangedHandler handler) {
-        this.contentChangedHandler = handler;
     }
 
     /** Records the current wall-clock time as the last transition instant.
@@ -76,6 +74,26 @@ class WindowTransitionHandler {
     long timeSinceTransition() {
         return System.currentTimeMillis() - lastTransitionTs;
     }
+
+    void setRenderSettleMaxMs(long value) {
+        renderSettleMaxMs = Math.max(RENDER_SETTLE_MS, value);
+    }
+
+    boolean isUiStable() {
+        long lastChange = lastUiChangeTs;
+        return lastChange == 0L || SystemClock.uptimeMillis() - lastChange >= STATE_CHANGED_WAIT_TIME_MS;
+    }
+
+    boolean isInExtendedSettleWindow() {
+        long transitionTs = lastTransitionTs;
+        if (transitionTs == 0L) return false;
+
+        long elapsed = System.currentTimeMillis() - transitionTs;
+        if (elapsed < RENDER_SETTLE_MS) return true;
+        if (elapsed > renderSettleMaxMs) return false;
+        return !isUiStable();
+    }
+
 
 
     // -------------------------------------------------------------------------
@@ -124,15 +142,8 @@ class WindowTransitionHandler {
                 debounceRunnable = null;
                 if (shouldCapture) {
                     Log.i(TAG, "[DISPATCH_TIMER_FIRE] type=window_transition result=capture app=" + pendingAppName);
-                    // Do NOT fire window_settled immediately — the page may still be blank.
-                    // Delegate to ContentChangedHandler's stability poll.
-                    if (contentChangedHandler != null) {
-                        contentChangedHandler.updateUiScreenChangeTs();
-                        contentChangedHandler.checkAfterWindowSettled(pendingAppName, pendingEventType);
-                    } else {
-                        captureCallback.onCapture(pendingAppName, pendingEventType,
-                                System.currentTimeMillis(), "window_settled");
-                    }
+                    captureCallback.onCapture(pendingAppName, pendingEventType,
+                            System.currentTimeMillis(), "window_settled");
                 } else {
                     Log.d(TAG, "[DISPATCH_TIMER_FIRE] type=window_transition result=no_capture (shouldCapture=false)");
                 }

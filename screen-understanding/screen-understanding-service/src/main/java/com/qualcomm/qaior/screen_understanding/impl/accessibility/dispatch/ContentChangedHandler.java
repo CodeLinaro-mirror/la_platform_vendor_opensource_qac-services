@@ -6,6 +6,7 @@
 package com.qualcomm.qaior.screen_understanding.impl.accessibility.dispatch;
 
 import android.os.Handler;
+import android.text.InputType;
 import android.util.Log;
 import android.view.accessibility.AccessibilityEvent;
 import android.view.accessibility.AccessibilityNodeInfo;
@@ -38,6 +39,7 @@ class ContentChangedHandler {
     private final ScrollTracker scrollTracker;
     private final WindowTransitionHandler windowTransitionHandler;
     private final TypingDetector typingDetector;
+    private final LongPressDetector longPressDetector;
     private final CaptureCallback captureCallback;
     private final Runnable cancelTrailing;
 
@@ -53,27 +55,28 @@ class ContentChangedHandler {
      */
     private volatile boolean isWaitingUiAnimation = false;
 
-    // Set by checkAfterWindowSettled to carry the window eventType through to onStable,
-    // so the deferred capture fires with the right tag ("window_settled") instead of "".
-    private volatile boolean isWindowSettledPoll = false;
-    private volatile int     windowSettledEventType = 0;
+    /**
+     * Invalidates stability polls that were posted before a session reset.
+     */
+    private volatile long resetGeneration = 0;
 
     /**
      * Structural hash of the last captured accessibility tree.
      * Accessed only from the main looper callbacks and reset post.
      */
     private String currentNodeStructHash = "";
-    private int    currentRichness       = -1;
 
     ContentChangedHandler(Handler mainHandler, RootNodeProvider rootProvider,
             ScrollTracker scrollTracker, WindowTransitionHandler windowTransitionHandler,
-            TypingDetector typingDetector, CaptureCallback captureCallback,
+            TypingDetector typingDetector, LongPressDetector longPressDetector,
+            CaptureCallback captureCallback,
             Runnable cancelTrailing) {
         this.mainHandler = mainHandler;
         this.rootProvider = rootProvider;
         this.scrollTracker = scrollTracker;
         this.windowTransitionHandler = windowTransitionHandler;
         this.typingDetector = typingDetector;
+        this.longPressDetector = longPressDetector;
         this.captureCallback = captureCallback;
         this.cancelTrailing = cancelTrailing;
     }
@@ -86,19 +89,27 @@ class ContentChangedHandler {
      * Entry point for TYPE_WINDOW_CONTENT_CHANGED. Called on the event thread.
      * Applies debounce, re-entrancy, and scroll gates before starting the animation wait.
      */
-    void check(String appName, long timestamp) {
+    void check(String appName, long timestamp, AccessibilityEvent event) {
         Log.d(TAG, "[DISPATCH_TIMER_START] type=content_changed_debounce delay_ms=" +
             CONTENT_CHANGED_DEBOUNCE_MS);
         if (scrollTracker.isUserScrolling()) {
             Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: user scrolling; skip.");
             return;
         }
+        if (longPressDetector.isWithinLongPressWindow()) {
+            Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: within long-press window; skip.");
+            return;
+        }
         if (isWaitingUiAnimation) {
             Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: already waiting for animation; skip.");
             return;
         }
-        if (System.currentTimeMillis() - lastUiScreenChangeTsMs <= CONTENT_CHANGED_DEBOUNCE_MS) {
+        if (isWithinRecentCaptureDebounce()) {
             Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: within debounce window; skip.");
+            return;
+        }
+        if (hasInputFieldSubtree(event)) {
+            Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: input field subtree; skip.");
             return;
         }
 
@@ -109,22 +120,8 @@ class ContentChangedHandler {
         Log.v(TAG, "WINDOW_CONTENT_CHANGED: starting animation wait for " + appName);
 
         long startTime = System.currentTimeMillis();
-        scheduleStabilityPoll(appName, /* oldKey= */ "", /* stableCount= */ 0, startTime);
-    }
-
-    /**
-     * Starts a proactive content-stability poll immediately after window_settled fires,
-     * bypassing the debounce gate. Allows the fully-loaded page state to be captured once
-     * network images settle, without waiting for a TYPE_WINDOW_CONTENT_CHANGED event that
-     * may have been dropped during the transition debounce window.
-     */
-    void checkAfterWindowSettled(String appName, int eventType) {
-        if (isWaitingUiAnimation) return;
-        isWaitingUiAnimation = true;
-        isWindowSettledPoll = true;
-        windowSettledEventType = eventType;
-        long startTime = System.currentTimeMillis();
-        scheduleStabilityPoll(appName, /* oldKey= */ "", 0, startTime);
+        scheduleStabilityPoll(appName, /* oldKey= */ "", /* stableCount= */ 0, startTime,
+                resetGeneration);
     }
 
     /**
@@ -135,12 +132,18 @@ class ContentChangedHandler {
         lastUiScreenChangeTsMs = System.currentTimeMillis();
     }
 
+    boolean isWithinRecentCaptureDebounce() {
+        return lastUiScreenChangeTsMs != 0
+                && System.currentTimeMillis() - lastUiScreenChangeTsMs <= CONTENT_CHANGED_DEBOUNCE_MS;
+    }
+
     /** Resets all state. Safe to call from any thread. */
     void reset() {
+        resetGeneration++;
         isWaitingUiAnimation = false;
         lastUiScreenChangeTsMs = 0;
         // currentNodeStructHash is main-looper-only; post the clear to avoid a data race.
-        mainHandler.post(() -> { currentNodeStructHash = ""; currentRichness = -1; });
+        mainHandler.post(() ->  currentNodeStructHash = "");
     }
 
     // -------------------------------------------------------------------------
@@ -148,13 +151,17 @@ class ContentChangedHandler {
     // -------------------------------------------------------------------------
 
     private void scheduleStabilityPoll(String appName, String oldKey,
-            int stableCount, long startTime) {
+            int stableCount, long startTime, long generation) {
         Log.i(TAG, "[DISPATCH_TIMER_CHECK] type=content_change poll_interval_ms=" + POLL_INTERVAL_MS);
         mainHandler.postDelayed(() ->
-                doPoll(appName, oldKey, stableCount, startTime), POLL_INTERVAL_MS);
+                doPoll(appName, oldKey, stableCount, startTime, generation), POLL_INTERVAL_MS);
     }
 
-    private void doPoll(String appName, String oldKey, int stableCount, long startTime) {
+    private void doPoll(String appName, String oldKey, int stableCount, long startTime,
+            long generation) {
+        if (generation != resetGeneration) {
+            return;
+        }
         // Abort if any inhibitor became true while we were waiting.
         if (scrollTracker.isUserScrolling()) {
             Log.d(TAG, "WINDOW_CONTENT_CHANGED: scroll resumed; aborting animation wait.");
@@ -177,7 +184,7 @@ class ContentChangedHandler {
 
         if (root == null) {
             if (elapsed < CONTENT_CHANGED_DEBOUNCE_MS) {
-                scheduleStabilityPoll(appName, oldKey, stableCount, startTime);
+                scheduleStabilityPoll(appName, oldKey, stableCount, startTime, generation);
             } else {
                 Log.d(TAG, "WINDOW_CONTENT_CHANGED: root null at timeout; fallback.");
                 onFallback();
@@ -185,51 +192,52 @@ class ContentChangedHandler {
             return;
         }
 
-        TreeSignature sig = signature(root);
+        String newKey = signature(root);
         root.recycle();
 
-        // Stability keys on hash AND richness: text still streaming in keeps richness
-        // rising, changing the key and resetting stableCount each cycle.
-        String newKey = sig.hash + "#" + sig.richness;
         int nextStableCount = newKey.equals(oldKey) ? stableCount + 1 : 0;
         if (nextStableCount >= STABLE_CYCLES_REQUIRED) {
-            onStable(appName, sig);
+            onStable(appName, generation);
             return;
         }
 
         if (elapsed < CONTENT_CHANGED_DEBOUNCE_MS) {
-            scheduleStabilityPoll(appName, newKey, nextStableCount, startTime);
+            scheduleStabilityPoll(appName, newKey, nextStableCount, startTime, generation);
         } else {
             Log.d(TAG, "WINDOW_CONTENT_CHANGED: timeout waiting for stable tree; fallback.");
             onFallback();
         }
     }
 
-    private void onStable(String appName, TreeSignature pollSig) {
+    private void onStable(String appName, long generation) {
+        if (generation != resetGeneration) {
+            return;
+        }
+        if (longPressDetector.isWithinLongPressWindow()) {
+            isWaitingUiAnimation = false;
+            Log.d(TAG, "WINDOW_CONTENT_CHANGED: onStable within long-press window; skip capture.");
+            return;
+        }
+
         AccessibilityNodeInfo root = rootProvider.getRootInActiveWindow();
         isWaitingUiAnimation = false;
-        boolean wasWindowSettled = isWindowSettledPoll;
-        int settledEventType     = windowSettledEventType;
-        isWindowSettledPoll      = false;
-        windowSettledEventType   = 0;
 
         if (root == null) {
             Log.d(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: root null after stabilisation; skip capture.");
             return;
         }
 
-        TreeSignature finalSig = signature(root);
+        String finalHash = signature(root);
         root.recycle();
-
-        boolean sameStructure = finalSig.hash.equals(currentNodeStructHash);
-        boolean richer        = finalSig.richness > currentRichness;
-        if (sameStructure && !richer) {
-            Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: structure+richness unchanged; skip capture.");
+        
+        boolean hashDiff = !finalHash.equals(currentNodeStructHash);
+        if (!hashDiff) {
+            Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: structure unchanged; skip capture.");
             return;
         }
 
         // Re-check guards one last time before committing.
-        if (System.currentTimeMillis() - lastUiScreenChangeTsMs <= CONTENT_CHANGED_DEBOUNCE_MS) {
+        if (isWithinRecentCaptureDebounce()) {
             Log.v(TAG, "[DISPATCH_CAPTURE_SKIP] WINDOW_CONTENT_CHANGED: fell back inside debounce window; skip.");
             return;
         }
@@ -241,50 +249,62 @@ class ContentChangedHandler {
         // Cancel any pending trailing-scroll capture to avoid near-duplicate frames.
         cancelTrailing.run();
 
-        currentNodeStructHash = finalSig.hash;
-        currentRichness       = finalSig.richness;
+        currentNodeStructHash = finalHash;
         lastUiScreenChangeTsMs = System.currentTimeMillis();
-        if (wasWindowSettled) {
-            Log.i(TAG, "[DISPATCH_TIMER_FIRE] type=window_settled result=capture (deferred, content loaded)");
-            captureCallback.onCapture(appName, settledEventType,
-                    System.currentTimeMillis(), "window_settled");
-        } else {
-            Log.i(TAG, "[DISPATCH_TIMER_FIRE] type=content_changed result=capture hash_changed=true");
-            captureCallback.onCapture(appName, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
-                    System.currentTimeMillis(), "");
-        }
+        
+        Log.i(TAG, "[DISPATCH_TIMER_FIRE] type=content_changed result=capture hash_changed=true");
+        captureCallback.onCapture(appName, AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED,
+                System.currentTimeMillis(), "content_changed");
     }
 
     private void onFallback() {
         isWaitingUiAnimation = false;
-        isWindowSettledPoll  = false;
-        windowSettledEventType = 0;
         Log.d(TAG, "WINDOW_CONTENT_CHANGED: animation wait aborted; no capture.");
     }
 
-    /** Struct hash + content-richness from one traversal. */
-    static final class TreeSignature {
-        final String hash;
-        final int richness;
-        TreeSignature(String hash, int richness) { this.hash = hash; this.richness = richness; }
+    private static boolean hasInputFieldSubtree(AccessibilityEvent event) {
+       if (event == null) return false;
+
+        AccessibilityNodeInfo source = event.getSource();
+        if (source == null) return false;
+        try {
+            return hasInputFieldSubtree(source);
+        } finally {
+            source.recycle();
+        }
     }
 
-    private static int walk(AccessibilityNodeInfo node, StringBuilder sb) {
-        sb.append(node.getClassName()).append("-").append(node.getWindowId()).append("[");
-        CharSequence t  = node.getText();
-        CharSequence cd = node.getContentDescription();
-        int richness = ((t != null && t.length() > 0) || (cd != null && cd.length() > 0)) ? 1 : 0;
+    private static boolean hasInputFieldSubtree(AccessibilityNodeInfo node) {
+        CharSequence className = node.getClassName();
+        if ((className != null && className.toString().contains("EditText"))
+                || node.getInputType() != InputType.TYPE_NULL) {
+            return true;
+        }
+
         for (int i = 0; i < node.getChildCount(); i++) {
             AccessibilityNodeInfo child = node.getChild(i);
-            if (child != null) { richness += walk(child, sb); child.recycle(); }
+            if (child == null) continue;
+            try {
+                if (hasInputFieldSubtree(child)) return true;
+            } finally {
+                child.recycle();
+            }
         }
-        sb.append("]");
-        return richness;
+        return false;
     }
 
-    private static TreeSignature signature(AccessibilityNodeInfo root) {
+    private static void walk(AccessibilityNodeInfo node, StringBuilder sb) {
+        sb.append(node.getClassName()).append("-").append(node.getWindowId()).append("[");
+        for (int i = 0; i < node.getChildCount(); i++) {
+            AccessibilityNodeInfo child = node.getChild(i);
+            if (child != null) { walk(child, sb); child.recycle(); }
+        }
+        sb.append("]");
+    }
+
+    private static String signature(AccessibilityNodeInfo root) {
         StringBuilder sb = new StringBuilder();
-        int r = walk(root, sb);
-        return new TreeSignature(sb.toString(), r);
+        walk(root, sb);
+        return sb.toString();
     }
 }

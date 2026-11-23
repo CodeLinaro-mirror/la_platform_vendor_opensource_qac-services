@@ -6,4 +6,29 @@ SPDX-License-Identifier: BSD-3-Clause-Clear
 <resources>
     <string name="app_name">ScreenUnderstanding</string>
     <string name="accessibility_service_description">Screen capture accessibility service</string>
+    <string-array name="system_pkgs_to_skip">
+        <item>android</item>
+        <item>com.android.systemui</item>
+        <!-- <item>com.android.settings</item> -->
+    </string-array>
+
+    <string-array name="known_launcher_pkgs">
+        <item>com.sec.android.app.launcher</item>
+        <item>com.samsung.android.oneui.home</item>
+        <item>com.google.android.apps.nexuslauncher</item>
+        <item>com.android.launcher</item>
+        <item>com.android.launcher3</item>
+        <item>com.bbk.launcher2</item>
+    </string-array>
+
+    <!-- Exact-or-prefix rules. The service package itself is skipped exactly in code. -->
+    <string-array name="disabled_apps">
+        <item>android</item>
+        <item>com.android.</item>
+        <item>com.samsung.android.</item>
+        <item>com.wssyncmldm</item>
+        <item>com.osp.app.</item>
+        <item>com.google.android.googlequicksearchbox</item>
+    </string-array>
+
 </resources>
